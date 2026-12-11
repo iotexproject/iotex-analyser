@@ -16,12 +16,22 @@ import (
 var testGormDB *gorm.DB
 
 func TestMain(m *testing.M) {
+	// A runtime dir of its own: the default one is shared, and go test runs the
+	// packages that use embedded postgres in parallel.
+	runtime, rtErr := os.MkdirTemp("", "embedded-postgres-")
+	if rtErr != nil {
+		panic(rtErr)
+	}
+	exit := func(code int) {
+		_ = os.RemoveAll(runtime)
+		os.Exit(code)
+	}
 	pg := embeddedpostgres.NewDatabase(
-		embeddedpostgres.DefaultConfig().Port(9990),
+		embeddedpostgres.DefaultConfig().RuntimePath(runtime).Port(9990),
 	)
 	if err := pg.Start(); err != nil {
 		fmt.Printf("WARNING: embedded postgres failed to start: %v\n  DB tests will be skipped.\n", err)
-		os.Exit(m.Run())
+		exit(m.Run())
 	}
 
 	dsn := "host=localhost user=postgres password=postgres dbname=postgres port=9990 sslmode=disable"
@@ -33,7 +43,7 @@ func TestMain(m *testing.M) {
 		fmt.Printf("WARNING: failed to connect to embedded postgres: %v\n  DB tests will be skipped.\n", err)
 		code := m.Run()
 		pg.Stop()
-		os.Exit(code)
+		exit(code)
 	}
 
 	dbpkg.SetDB(testGormDB)
@@ -45,7 +55,7 @@ func TestMain(m *testing.M) {
 
 	code := m.Run()
 	pg.Stop()
-	os.Exit(code)
+	exit(code)
 }
 
 // resetDB truncates account_vote and resets the identity sequence between tests.

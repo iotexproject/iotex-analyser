@@ -29,6 +29,9 @@ func TestMain(m *testing.M) {
 	if rtErr != nil {
 		panic(rtErr)
 	}
+	// The defer covers a panicking setup step; exit covers os.Exit, which
+	// skips defers.
+	defer func() { _ = os.RemoveAll(runtime) }()
 	exit := func(code int) {
 		_ = os.RemoveAll(runtime)
 		os.Exit(code)

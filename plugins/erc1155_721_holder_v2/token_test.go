@@ -26,12 +26,25 @@ import (
 var testGormDB *gorm.DB
 
 func TestMain(m *testing.M) {
+	// A runtime dir of its own: the default one is shared, and go test runs the
+	// packages that use embedded postgres in parallel.
+	runtime, rtErr := os.MkdirTemp("", "embedded-postgres-")
+	if rtErr != nil {
+		panic(rtErr)
+	}
+	// The defer covers a panicking setup step; exit covers os.Exit, which
+	// skips defers.
+	defer func() { _ = os.RemoveAll(runtime) }()
+	exit := func(code int) {
+		_ = os.RemoveAll(runtime)
+		os.Exit(code)
+	}
 	pg := embeddedpostgres.NewDatabase(
-		embeddedpostgres.DefaultConfig().Port(9993),
+		embeddedpostgres.DefaultConfig().RuntimePath(runtime).Port(9993),
 	)
 	if err := pg.Start(); err != nil {
 		fmt.Printf("failed to start embedded postgres: %v\n", err)
-		os.Exit(1)
+		exit(1)
 	}
 
 	dsn := "host=localhost user=postgres password=postgres dbname=postgres port=9993 sslmode=disable"
@@ -42,19 +55,19 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		fmt.Printf("failed to connect embedded postgres: %v\n", err)
 		_ = pg.Stop()
-		os.Exit(1)
+		exit(1)
 	}
 
 	dbpkg.SetDB(testGormDB)
 	if err := testGormDB.AutoMigrate(&dbpkg.IndexHeight{}); err != nil {
 		fmt.Printf("failed to migrate postgres tables: %v\n", err)
 		_ = pg.Stop()
-		os.Exit(1)
+		exit(1)
 	}
 
 	code := m.Run()
 	_ = pg.Stop()
-	os.Exit(code)
+	exit(code)
 }
 
 func TestContractTypeCacheShortCircuit(t *testing.T) {

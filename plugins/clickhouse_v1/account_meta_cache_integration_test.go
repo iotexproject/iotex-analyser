@@ -22,12 +22,25 @@ import (
 var testGormDB *gorm.DB
 
 func TestMain(m *testing.M) {
+	// A runtime dir of its own: the default one is shared, and go test runs the
+	// packages that use embedded postgres in parallel.
+	runtime, rtErr := os.MkdirTemp("", "embedded-postgres-")
+	if rtErr != nil {
+		panic(rtErr)
+	}
+	// The defer covers a panicking setup step; exit covers os.Exit, which
+	// skips defers.
+	defer func() { _ = os.RemoveAll(runtime) }()
+	exit := func(code int) {
+		_ = os.RemoveAll(runtime)
+		os.Exit(code)
+	}
 	port, err := getFreePort()
 	if err != nil {
 		panic(err)
 	}
 	pg := embeddedpostgres.NewDatabase(
-		embeddedpostgres.DefaultConfig().Port(uint32(port)),
+		embeddedpostgres.DefaultConfig().RuntimePath(runtime).Port(uint32(port)),
 	)
 	if err := pg.Start(); err != nil {
 		panic(err)
@@ -51,7 +64,7 @@ func TestMain(m *testing.M) {
 
 	code := m.Run()
 	_ = pg.Stop()
-	os.Exit(code)
+	exit(code)
 }
 
 func getFreePort() (int, error) {

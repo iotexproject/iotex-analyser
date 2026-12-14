@@ -131,6 +131,11 @@ func delegate(ctx context.Context) error {
 		}
 		return db.UpdateIndexHeightByTx(tx, "delegate_record", pluginHeight)
 	})
+	if err != nil {
+		return err
+	}
+	// UpdateIndexHeightByTx does not cache; publish the committed height
+	_, err = db.PublishIndexHeight("delegate_record")
 	return err
 }
 

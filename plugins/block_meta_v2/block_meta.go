@@ -22,6 +22,8 @@ const VERSION = "2.0.0"
 
 var (
 	ActiveBlockProducers []string
+	// activeProducersEpoch is the epoch ActiveBlockProducers belongs to.
+	activeProducersEpoch uint64
 )
 
 type blockMetaV2Plugin struct {
@@ -53,7 +55,9 @@ func (b blockMetaV2Plugin) PutBlock(ctx context.Context, blk *block.Block) error
 	epochNum := kernel.GetEpochNum(blkHeight)
 	epochHeight := kernel.GetEpochHeight(epochNum)
 	chainClient := kernel.ChainClient()
-	if blkHeight == epochHeight || ActiveBlockProducers == nil {
+	// Refresh whenever the block is in another epoch than the cached list: a
+	// retried batch can start back in the previous epoch.
+	if needProducerRefresh(epochNum) {
 		if err := b.updateActiveBlockProducers(chainClient, epochNum); err != nil {
 			return err
 		}
@@ -135,13 +139,19 @@ func (b blockMetaV2Plugin) updateActiveBlockProducers(chainClient iotexapi.APISe
 	if err := activeBlockProducers.Deserialize(readStateRes.GetData()); err != nil {
 		return errors.Wrap(err, "failed to deserialize active block producers")
 	}
-	ActiveBlockProducers = []string{}
+	producers := []string{}
 	for _, activeBlockProducer := range activeBlockProducers {
-		ActiveBlockProducers = append(ActiveBlockProducers, activeBlockProducer.Address)
+		producers = append(producers, activeBlockProducer.Address)
 	}
-
+	ActiveBlockProducers = producers
+	activeProducersEpoch = epochNumber
 	return nil
 }
 
 // exported
 var Plugin = blockMetaV2Plugin{}
+
+// needProducerRefresh reports whether ActiveBlockProducers must be read for epochNum.
+func needProducerRefresh(epochNum uint64) bool {
+	return ActiveBlockProducers == nil || activeProducersEpoch != epochNum
+}

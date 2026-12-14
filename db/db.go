@@ -72,7 +72,11 @@ func SetDB(gormDB *gorm.DB) {
 
 // AutoMigrate run auto migration for given models
 func AutoMigrate(index string, dst ...interface{}) error {
-	height, err := GetIndexHeight(index)
+	// Decide on the committed height, not the cache: dropping the tables of a
+	// plugin whose cached height is stale would lose its data. The locking read
+	// also waits for a transaction of a previous run of the plugin that is still
+	// writing its height. It creates the height row if there is none.
+	height, err := lockedCommittedIndexHeight(index)
 	if err != nil {
 		return err
 	}

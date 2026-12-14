@@ -177,6 +177,11 @@ outerLoop:
 		}
 		return db.UpdateIndexHeightByTx(tx, "delegate", pluginHeight)
 	})
+	if err != nil {
+		return err
+	}
+	// UpdateIndexHeightByTx does not cache; publish the committed height
+	_, err = db.PublishIndexHeight("delegate")
 	return err
 }
 

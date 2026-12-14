@@ -16,7 +16,6 @@ import (
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"gorm.io/gorm"
 )
 
 const (
@@ -81,6 +80,10 @@ type runner struct {
 	err          error
 	mu           sync.RWMutex
 	batchSizeMgr *batchSizeManager // 批次大小管理器
+	// needReconcile makes the next nextHeight read the committed height (with
+	// db.ReconcileIndexHeight) instead of the cache. Only the runner goroutine
+	// uses it.
+	needReconcile bool
 
 	// stats tracking
 	startNano       atomic.Int64
@@ -97,6 +100,8 @@ func newRunner(status pluginStatus, p plugin.Adapter, dao kernel.BatchBlockDao) 
 		logger:    log.Logger("runner"),
 		isRunning: new(kernel.AtomicBool),
 		wg:        &sync.WaitGroup{},
+		// a previous process may have stopped in the middle of a put
+		needReconcile: true,
 	}
 	return r, nil
 }
@@ -128,12 +133,53 @@ func (r *runner) Error() error {
 }
 
 func (r *runner) nextHeight() (uint64, error) {
-	height, err := db.GetIndexHeight(r.plugin.Name())
+	var height uint64
+	var err error
+	if r.needReconcile {
+		// A put failed or was cut short: bring the cache up to what committed
+		// before choosing the next block.
+		height, err = reconcileIndexHeight(r.plugin.Name())
+		if err == nil {
+			r.needReconcile = false
+		}
+	} else {
+		height, err = getIndexHeight(r.plugin.Name())
+	}
 	if err != nil {
 		return 0, err
 	}
 	nextHeight := height + 1
 	return nextHeight, nil
+}
+
+// The index-height functions the runner uses; variables so tests can replace them.
+var (
+	getIndexHeight       = db.GetIndexHeight
+	reconcileIndexHeight = db.ReconcileIndexHeight
+	publishIndexHeight   = db.PublishIndexHeight
+)
+
+// putFailed runs after PutBlock / PutBlocks failed or panicked. The plugin's write
+// may have rolled back, or committed with the error reported anyway; the next
+// nextHeight reconciles the cache with the database before picking a block (#177).
+func (r *runner) putFailed() {
+	r.needReconcile = true
+}
+
+// putDone runs after PutBlock / PutBlocks succeeded and caches the height the plugin
+// committed. UpdateIndexHeightByTx no longer caches it before the commit, so this is
+// where the runner, and the plugins that depend on this one, see it. It reports
+// whether the runner must stop this pass because the height could not be read.
+func (r *runner) putDone() (stop bool) {
+	if _, err := publishIndexHeight(r.plugin.Name()); err != nil {
+		r.logger.Error("failed to read the committed index height after a put, retrying...",
+			zap.String("pluginName", r.plugin.Name()),
+			zap.Error(err),
+		)
+		r.needReconcile = true
+		return true
+	}
+	return false
 }
 
 func (r *runner) Start(ctx context.Context) error {
@@ -152,6 +198,13 @@ func (r *runner) Start(ctx context.Context) error {
 	case plugin.TypeStandard:
 	default:
 	}
+	// Bring the cached height up to the committed one before the plugin starts:
+	// its Start may read it, and a put of a previous run of this plugin may have
+	// committed without its height being cached (#177).
+	if _, err := reconcileIndexHeight(r.plugin.Name()); err != nil {
+		return errors.Wrap(err, "failed to read the committed index height")
+	}
+	r.needReconcile = false
 	// Start the plugin first so its AutoMigrate runs while IndexHeight is
 	// still 0 — that's the trigger for create-tables. In catch-up mode the
 	// height bump below would otherwise race ahead of AutoMigrate and leave
@@ -160,26 +213,24 @@ func (r *runner) Start(ctx context.Context) error {
 		return errors.Wrap(err, "failed to start runner")
 	}
 	if config.Default.Iotex.CatchUpMode {
-		if err := db.DB().Transaction(func(tx *gorm.DB) error {
-			var daoHeight uint64
-			for i := 0; i < 5; i++ {
-				daoHeight, _ = r.dao.Height()
-				if daoHeight == 0 {
-					r.logger.Warn("retrying fetch dao height")
-					time.Sleep(time.Second)
-					continue
-				}
-				r.logger.Info("daoheight", zap.Uint64("daoheight", daoHeight), zap.String("name", r.plugin.Name()))
-				break
-			}
+		var daoHeight uint64
+		for i := 0; i < 5; i++ {
+			daoHeight, _ = r.dao.Height()
 			if daoHeight == 0 {
-				return errors.New("failed to fetch dao height")
+				r.logger.Warn("retrying fetch dao height")
+				time.Sleep(time.Second)
+				continue
 			}
-			if config.Default.Iotex.CatchUpStartHeight > 0 {
-				daoHeight = config.Default.Iotex.CatchUpStartHeight - 1
-			}
-			return db.UpdateIndexHeightByTx(tx, r.plugin.Name(), daoHeight)
-		}); err != nil {
+			r.logger.Info("daoheight", zap.Uint64("daoheight", daoHeight), zap.String("name", r.plugin.Name()))
+			break
+		}
+		if daoHeight == 0 {
+			return errors.New("failed to fetch dao height")
+		}
+		if config.Default.Iotex.CatchUpStartHeight > 0 {
+			daoHeight = config.Default.Iotex.CatchUpStartHeight - 1
+		}
+		if err := db.SetIndexHeight(r.plugin.Name(), daoHeight); err != nil {
 			return err
 		}
 	}
@@ -195,6 +246,12 @@ func (r *runner) Start(ctx context.Context) error {
 				r.logger.Error("failed to put data to plugin",
 					zap.String("pluginName", r.plugin.Name()),
 					zap.Uint64("blkHeight", blk.Height()),
+					zap.Error(err),
+				)
+			}
+			if _, err := db.PublishIndexHeight(r.plugin.Name()); err != nil {
+				r.logger.Error("failed to read the committed index height",
+					zap.String("pluginName", r.plugin.Name()),
 					zap.Error(err),
 				)
 			}
@@ -327,6 +384,7 @@ func (r *runner) Start(ctx context.Context) error {
 									zap.Uint64("height", nextHeight),
 									zap.Error(r.Error()),
 								)
+								r.putFailed()
 								exit = true
 							}
 						}()
@@ -341,6 +399,10 @@ func (r *runner) Start(ctx context.Context) error {
 									zap.Int("batchSize", len(blks)),
 									zap.Error(err),
 								)
+								r.putFailed()
+								return true
+							}
+							if r.putDone() {
 								return true
 							}
 							r.UpdateStatus(PluginStatusPutOK)
@@ -374,6 +436,10 @@ func (r *runner) Start(ctx context.Context) error {
 								zap.Uint64("height", blk.Height()),
 								zap.Error(err),
 							)
+							r.putFailed()
+							return true
+						}
+						if r.putDone() {
 							return true
 						}
 						r.UpdateStatus(PluginStatusPutOK)

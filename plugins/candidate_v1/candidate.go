@@ -219,7 +219,7 @@ func (b *candidatePlugin) putBlock(ctx context.Context, blk *block.Block) error 
 func (b *candidatePlugin) commit() error {
 	err := db.DB().Transaction(func(tx *gorm.DB) error {
 		if len(b.candidateDatas) > 0 {
-			if err := db.DB().Model(&Candidate{}).CreateInBatches(b.candidateDatas, 2000).Error; err != nil {
+			if err := tx.Model(&Candidate{}).CreateInBatches(b.candidateDatas, 2000).Error; err != nil {
 				slog.L().Error("put candidateDatas ", zap.String("plugin", b.Name()), zap.Int("size", len(b.candidateDatas)))
 				b.candidateDatas = b.candidateDatas[:0]
 				return err

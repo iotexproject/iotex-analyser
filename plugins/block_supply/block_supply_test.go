@@ -302,6 +302,9 @@ func TestPutBlocks_vs_PutBlock_DBConsistency(t *testing.T) {
 	for _, blk := range blks {
 		p := newPlugin(t)
 		require.NoError(p.PutBlock(ctx, blk))
+		// what the runner does after a successful put
+		_, err := dbpkg.PublishIndexHeight(p.Name())
+		require.NoError(err)
 	}
 	seqRows := queryBlockSupply(t)
 
@@ -313,5 +316,64 @@ func TestPutBlocks_vs_PutBlock_DBConsistency(t *testing.T) {
 			"TotalSupply mismatch at height %d", h)
 		require.Equal(batchRow.TotalCirculatingSupply, seqRow.TotalCirculatingSupply,
 			"TotalCirculatingSupply mismatch at height %d", h)
+	}
+}
+
+// A failed commit leaves the running balances as they were, so the runner's retry
+// of the same blocks writes the same rows as a first attempt (#177).
+func TestPutBlocks_RetryAfterFailedCommit(t *testing.T) {
+	resetDB(t)
+	require := require.New(t)
+	ctx := context.Background()
+
+	insertAIRow(t, 1, address.ZeroAddress, big.NewInt(1000), big.NewInt(0))
+	insertAIRow(t, 2, lockAddresses, big.NewInt(500), big.NewInt(0))
+	insertAIRow(t, 3, address.ZeroAddress, big.NewInt(0), big.NewInt(200))
+
+	p := newPlugin(t)
+	require.NoError(p.PutBlocks(ctx, []*block.Block{makeTestBlock(1)}))
+
+	// the insert fails inside the commit, after the deltas were applied
+	require.NoError(testGormDB.Exec("ALTER TABLE block_supply RENAME TO block_supply_away").Error)
+	require.Error(p.PutBlocks(ctx, []*block.Block{makeTestBlock(2), makeTestBlock(3)}))
+	require.NoError(testGormDB.Exec("ALTER TABLE block_supply_away RENAME TO block_supply").Error)
+
+	require.NoError(p.PutBlocks(ctx, []*block.Block{makeTestBlock(2), makeTestBlock(3)}))
+	requireRowsMatchOracle(t, 3)
+}
+
+// If the commit succeeded but the error came back anyway (the connection dropped
+// around COMMIT), the runner moves on to the next block; the balances must include
+// the committed batch.
+func TestPutBlocks_AfterCommitReportedAsFailed(t *testing.T) {
+	resetDB(t)
+	require := require.New(t)
+	ctx := context.Background()
+
+	insertAIRow(t, 1, address.ZeroAddress, big.NewInt(1000), big.NewInt(0))
+	insertAIRow(t, 2, address.ZeroAddress, big.NewInt(0), big.NewInt(300))
+	insertAIRow(t, 3, lockAddresses, big.NewInt(100), big.NewInt(0))
+
+	p := newPlugin(t)
+	require.NoError(p.PutBlocks(ctx, []*block.Block{makeTestBlock(1)}))
+	require.NoError(p.PutBlocks(ctx, []*block.Block{makeTestBlock(2)}))
+	// what a lost COMMIT reply leaves behind: block 2 is committed, the plugin
+	// saw an error and its balances are whatever the failed call left
+	p.stale = true
+	p.runningBalance[address.ZeroAddress] = big.NewInt(424242)
+
+	require.NoError(p.PutBlocks(ctx, []*block.Block{makeTestBlock(3)}))
+	requireRowsMatchOracle(t, 3)
+}
+
+func requireRowsMatchOracle(t *testing.T, n uint64) {
+	t.Helper()
+	require := require.New(t)
+	rows := queryBlockSupply(t)
+	require.Len(rows, int(n))
+	for h := uint64(1); h <= n; h++ {
+		wantTS, wantCS := supplyFromFullAggregate(t, h)
+		require.Equal(wantTS, rows[h].TotalSupply, "TotalSupply at height %d", h)
+		require.Equal(wantCS, rows[h].TotalCirculatingSupply, "TotalCirculatingSupply at height %d", h)
 	}
 }

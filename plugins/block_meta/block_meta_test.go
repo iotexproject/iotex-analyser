@@ -317,3 +317,16 @@ func TestCommit_BatchUpsert(t *testing.T) {
 	require.Len(rows, 1)
 	require.Equal("validator-one-updated", rows[10].ProducerName)
 }
+
+// A retried batch that starts back in epoch A after the cached list moved on to
+// epoch B must refresh the list, also mid-epoch (#177).
+func TestNeedProducerRefresh(t *testing.T) {
+	savedList, savedEpoch := ActiveBlockProducers, activeProducersEpoch
+	defer func() { ActiveBlockProducers, activeProducersEpoch = savedList, savedEpoch }()
+
+	ActiveBlockProducers = nil
+	require.True(t, needProducerRefresh(7))
+	ActiveBlockProducers, activeProducersEpoch = []string{"io1a"}, 8
+	require.True(t, needProducerRefresh(7), "list is for epoch 8")
+	require.False(t, needProducerRefresh(8))
+}

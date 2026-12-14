@@ -21,6 +21,8 @@ type blockSupplyPlugin struct {
 	// runningBalance tracks cumulative net balance (in_flow - out_flow) for each
 	// tracked address in memory, so putBlock only needs a cheap per-block point query.
 	runningBalance map[string]*big.Int
+	// stale is set after a failed PutBlocks; the next one re-seeds runningBalance.
+	stale bool
 }
 
 func (b *blockSupplyPlugin) Name() string {
@@ -46,15 +48,21 @@ func (b *blockSupplyPlugin) Start(ctx context.Context) error {
 	if err != nil {
 		return errors.Wrap(err, "failed to get index height for block_supply")
 	}
+	return b.seed(tipHeight)
+}
+
+// seed sets runningBalance to the cumulative balances at height.
+func (b *blockSupplyPlugin) seed(height uint64) error {
 	trackedAddrs := []string{address.ZeroAddress, lockAddresses}
-	b.runningBalance = make(map[string]*big.Int, len(trackedAddrs))
+	balances := make(map[string]*big.Int, len(trackedAddrs))
 	for _, addr := range trackedAddrs {
-		bal, err := accountBalanceByHeight(tipHeight, addr)
+		bal, err := accountBalanceByHeight(height, addr)
 		if err != nil {
 			return errors.Wrapf(err, "failed to init running balance for %s", addr)
 		}
-		b.runningBalance[addr] = bal
+		balances[addr] = bal
 	}
+	b.runningBalance = balances
 	return nil
 }
 
@@ -98,14 +106,31 @@ func (b *blockSupplyPlugin) commit() error {
 }
 
 func (b *blockSupplyPlugin) PutBlock(ctx context.Context, blk *block.Block) error {
-	if err := b.putBlock(ctx, blk); err != nil {
-		return err
-	}
-	b.tipHeight = blk.Height()
-	return b.commit()
+	return b.PutBlocks(ctx, []*block.Block{blk})
 }
 
-func (b *blockSupplyPlugin) PutBlocks(ctx context.Context, blks []*block.Block) error {
+// PutBlocks applies blks and commits them. After any error the running balances
+// can no longer be trusted: the deltas of blks were applied, and the commit may have
+// rolled back or, if only the reply was lost, succeeded. The next call re-seeds them
+// from the committed height, which the runner has reconciled by then, so a retry
+// neither applies deltas twice nor drops a batch that did commit (#177).
+func (b *blockSupplyPlugin) PutBlocks(ctx context.Context, blks []*block.Block) (err error) {
+	if b.stale {
+		height, err := db.GetCommittedIndexHeight(b.Name())
+		if err != nil {
+			return err
+		}
+		if err := b.seed(height); err != nil {
+			return err
+		}
+		b.stale = false
+	}
+	defer func() {
+		if err != nil {
+			b.stale = true
+			b.supplies = nil
+		}
+	}()
 	for _, blk := range blks {
 		if err := b.putBlock(ctx, blk); err != nil {
 			return err

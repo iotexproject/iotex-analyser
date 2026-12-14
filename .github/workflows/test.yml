@@ -1,0 +1,41 @@
+name: test
+
+on:
+  pull_request:
+  push:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+# A newer push to the same PR cancels the older run; every push to main keeps
+# its own run, so each merged revision gets a result.
+concurrency:
+  group: test-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      # Same tags as the Makefile build.
+      - name: go vet
+        run: go vet -tags 'nosilkworm,generic' ./...
+
+      # Packages with DB tests start their own embedded Postgres, and
+      # staking_actions_ch starts a ClickHouse container (Docker is on the
+      # runner). The skipped tests are developer integration tests: they read a
+      # local config (ConfigPath, .vscode/mainnet.config.yml), a local chain.db,
+      # or the live chain, and cannot run on a hosted runner.
+      - name: go test
+        run: |
+          go test -tags 'nosilkworm,generic' -race -count=1 \
+            -skip '^(TestPutBlockAndGetBlockByHeight|TestGetBlockByHeight|TestCandidateList|TestRange|TestDelegate|TestGetDelegateActive|TestVotes|TestERC1155|TestProbationList|TestHermesUpdate|TestHermesVotingResults|TestVotingResultV1|TestTraceBlock)$' \
+            ./...

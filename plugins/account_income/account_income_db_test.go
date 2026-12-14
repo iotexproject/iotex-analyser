@@ -9,6 +9,7 @@ import (
 
 	embeddedpostgres "github.com/fergusstrange/embedded-postgres"
 	dbpkg "github.com/iotexproject/iotex-analyser/db"
+	"github.com/iotexproject/iotex-analyser/internal/citest"
 	"github.com/iotexproject/iotex-core/v2/action"
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 	"github.com/stretchr/testify/require"
@@ -19,12 +20,29 @@ import (
 var testGormDB *gorm.DB
 
 func TestMain(m *testing.M) {
+	// A runtime dir of its own: the default one is shared, and go test runs the
+	// packages that use embedded postgres in parallel.
+	runtime, rtErr := os.MkdirTemp("", "embedded-postgres-")
+	if rtErr != nil {
+		panic(rtErr)
+	}
+	// The defer covers a panicking setup step; exit covers os.Exit, which
+	// skips defers.
+	defer func() { _ = os.RemoveAll(runtime) }()
+	exit := func(code int) {
+		_ = os.RemoveAll(runtime)
+		os.Exit(code)
+	}
 	pg := embeddedpostgres.NewDatabase(
-		embeddedpostgres.DefaultConfig().Port(9987),
+		embeddedpostgres.DefaultConfig().RuntimePath(runtime).Port(9987),
 	)
 	if err := pg.Start(); err != nil {
+		if citest.Required() {
+			fmt.Printf("FATAL: embedded postgres failed to start: %v\n  CI requires the DB fixture.\n", err)
+			exit(1)
+		}
 		fmt.Printf("WARNING: embedded postgres failed to start: %v\n  DB tests will be skipped.\n", err)
-		os.Exit(m.Run())
+		exit(m.Run())
 	}
 
 	dsn := "host=localhost user=postgres password=postgres dbname=postgres port=9987 sslmode=disable"
@@ -33,10 +51,16 @@ func TestMain(m *testing.M) {
 		DisableForeignKeyConstraintWhenMigrating: true,
 	})
 	if err != nil {
+		if citest.Required() {
+			fmt.Printf("FATAL: failed to connect to embedded postgres: %v\n  CI requires the DB fixture.\n", err)
+			_ = pg.Stop()
+			exit(1)
+		}
+		testGormDB = nil
 		fmt.Printf("WARNING: failed to connect to embedded postgres: %v\n  DB tests will be skipped.\n", err)
 		code := m.Run()
 		pg.Stop()
-		os.Exit(code)
+		exit(code)
 	}
 
 	dbpkg.SetDB(testGormDB)
@@ -45,13 +69,18 @@ func TestMain(m *testing.M) {
 		&dbpkg.IndexHeight{}, &dbpkg.Store{},
 		&AccountIncome{}, &AccountIncomeCount{},
 	); err != nil {
+		if citest.Required() {
+			fmt.Printf("FATAL: failed to migrate tables: %v\n  CI requires the DB fixture.\n", err)
+			_ = pg.Stop()
+			exit(1)
+		}
 		fmt.Printf("WARNING: failed to migrate tables: %v\n  DB tests will be skipped.\n", err)
 		testGormDB = nil
 	}
 
 	code := m.Run()
 	pg.Stop()
-	os.Exit(code)
+	exit(code)
 }
 
 func resetTestDB(t *testing.T) {

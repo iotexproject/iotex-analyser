@@ -197,7 +197,9 @@ func filterStakingCandidates(
 		probationMap[elem.Address] = elem.Count
 	}
 	for _, cand := range candidates.Candidates {
-		filterCand := *cand
+		// Clone, not *cand: a generated message must not be copied by value
+		// (it embeds a mutex), and the probation edit must not touch cand.
+		filterCand := proto.Clone(cand).(*iotextypes.CandidateV2)
 		votingPowerInt, ok := new(big.Int).SetString(cand.TotalWeightedVotes, 10)
 		if !ok {
 			return nil, errors.New("total weighted votes convert error")
@@ -212,7 +214,7 @@ func filterStakingCandidates(
 			return nil, errors.New("total weighted votes convert error")
 		}
 		updatedVotingPower[cand.OperatorAddress] = totalWeightedVotes
-		candidatesMap[cand.OperatorAddress] = &filterCand
+		candidatesMap[cand.OperatorAddress] = filterCand
 	}
 	// sort again with updated voting power
 	sorted := util.Sort(updatedVotingPower, epochStartHeight)

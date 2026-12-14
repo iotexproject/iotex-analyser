@@ -17,6 +17,7 @@ import (
 	dbpkg "github.com/iotexproject/iotex-analyser/db"
 	"github.com/iotexproject/iotex-analyser/models"
 	"github.com/iotexproject/iotex-core/v2/action"
+	"github.com/iotexproject/iotex-core/v2/action/protocol/staking"
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 	"github.com/iotexproject/iotex-core/v2/test/identityset"
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
@@ -35,12 +36,25 @@ var (
 )
 
 func TestMain(m *testing.M) {
+	// A runtime dir of its own: the default one is shared, and go test runs the
+	// packages that use embedded postgres in parallel.
+	runtime, rtErr := os.MkdirTemp("", "embedded-postgres-")
+	if rtErr != nil {
+		panic(rtErr)
+	}
+	// The defer covers a panicking setup step; exit covers os.Exit, which
+	// skips defers.
+	defer func() { _ = os.RemoveAll(runtime) }()
+	exit := func(code int) {
+		_ = os.RemoveAll(runtime)
+		os.Exit(code)
+	}
 	pg := embeddedpostgres.NewDatabase(
-		embeddedpostgres.DefaultConfig().Port(9992),
+		embeddedpostgres.DefaultConfig().RuntimePath(runtime).Port(9992),
 	)
 	if err := pg.Start(); err != nil {
 		fmt.Printf("failed to start embedded postgres: %v\n", err)
-		os.Exit(1)
+		exit(1)
 	}
 
 	dsn := "host=localhost user=postgres password=postgres dbname=postgres port=9992 sslmode=disable"
@@ -51,13 +65,13 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		fmt.Printf("failed to connect embedded postgres: %v\n", err)
 		_ = pg.Stop()
-		os.Exit(1)
+		exit(1)
 	}
 	dbpkg.SetDB(testGormDB)
 	if err := testGormDB.AutoMigrate(&dbpkg.IndexHeight{}, &models.Candidate{}); err != nil {
 		fmt.Printf("failed to migrate postgres tables: %v\n", err)
 		_ = pg.Stop()
-		os.Exit(1)
+		exit(1)
 	}
 
 	clickhouseName = fmt.Sprintf("staking-actions-ch-test-%d", time.Now().UnixNano())
@@ -65,28 +79,28 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		fmt.Printf("failed to start clickhouse container: %v\n", err)
 		_ = pg.Stop()
-		os.Exit(1)
+		exit(1)
 	}
 	clickhouseDB, err = connectClickHouse(clickhousePort)
 	if err != nil {
 		_ = stopClickHouse(clickhouseName)
 		_ = pg.Stop()
 		fmt.Printf("failed to connect clickhouse: %v\n", err)
-		os.Exit(1)
+		exit(1)
 	}
 	chDB = clickhouseDB
 	if err := recreateStakingActionsTable(); err != nil {
 		_ = stopClickHouse(clickhouseName)
 		_ = pg.Stop()
 		fmt.Printf("failed to create clickhouse table: %v\n", err)
-		os.Exit(1)
+		exit(1)
 	}
 
 	code := m.Run()
 
 	_ = stopClickHouse(clickhouseName)
 	_ = pg.Stop()
-	os.Exit(code)
+	exit(code)
 }
 
 func TestStakingActionChPutBlockLifecycle(t *testing.T) {
@@ -106,7 +120,7 @@ func TestStakingActionChPutBlockLifecycle(t *testing.T) {
 	blocks := []*block.Block{
 		mustBuildBlock(t, 1,
 			mustSignedCreateStake(t, 1, "cand1", "100", 30, true, identityset.PrivateKey(1)),
-			receiptFor(t, mustSignedCreateStake(t, 1, "cand1", "100", 30, true, identityset.PrivateKey(1)), uint64(iotextypes.ReceiptStatus_Success), bucketLog(100)),
+			receiptFor(t, mustSignedCreateStake(t, 1, "cand1", "100", 30, true, identityset.PrivateKey(1)), uint64(iotextypes.ReceiptStatus_Success), bucketLog(staking.HandleCreateStake, 100)),
 		),
 		mustBuildBlock(t, 2,
 			mustSignedDepositToStake(t, 2, 100, "20", identityset.PrivateKey(1)),
@@ -134,7 +148,7 @@ func TestStakingActionChPutBlockLifecycle(t *testing.T) {
 		),
 		mustBuildBlock(t, 8,
 			mustSignedCandidateRegister(t, 8, "cand3", addrC, "500", 91, true, identityset.PrivateKey(3)),
-			receiptFor(t, mustSignedCandidateRegister(t, 8, "cand3", addrC, "500", 91, true, identityset.PrivateKey(3)), uint64(iotextypes.ReceiptStatus_Success), bucketLog(200)),
+			receiptFor(t, mustSignedCandidateRegister(t, 8, "cand3", addrC, "500", 91, true, identityset.PrivateKey(3)), uint64(iotextypes.ReceiptStatus_Success), bucketLog(staking.HandleCandidateRegister, 200)),
 		),
 		mustBuildBlock(t, 9,
 			mustSignedDepositToStake(t, 9, 100, "999", identityset.PrivateKey(2)),
@@ -181,7 +195,7 @@ func TestStakingActionChPutBlockRestakeFixBeforeGreenland(t *testing.T) {
 	restake := mustSignedRestake(t, 3, 300, 91, true, identityset.PrivateKey(1))
 
 	blocks := []*block.Block{
-		mustBuildBlock(t, 1, create, receiptFor(t, create, uint64(iotextypes.ReceiptStatus_Success), bucketLog(300))),
+		mustBuildBlock(t, 1, create, receiptFor(t, create, uint64(iotextypes.ReceiptStatus_Success), bucketLog(staking.HandleCreateStake, 300))),
 		mustBuildBlock(t, 2, unstake, receiptFor(t, unstake, uint64(iotextypes.ReceiptStatus_Success))),
 		mustBuildBlock(t, 3, restake, receiptFor(t, restake, uint64(iotextypes.ReceiptStatus_Success))),
 	}
@@ -215,7 +229,7 @@ func TestStakingActionChPutBlocksMatchesSequential(t *testing.T) {
 	change := mustSignedChangeCandidate(t, 4, "cand2", 100, identityset.PrivateKey(2))
 
 	blocks := []*block.Block{
-		mustBuildBlock(t, 1, create, receiptFor(t, create, uint64(iotextypes.ReceiptStatus_Success), bucketLog(100))),
+		mustBuildBlock(t, 1, create, receiptFor(t, create, uint64(iotextypes.ReceiptStatus_Success), bucketLog(staking.HandleCreateStake, 100))),
 		mustBuildBlock(t, 2, deposit, receiptFor(t, deposit, uint64(iotextypes.ReceiptStatus_Success))),
 		mustBuildBlock(t, 3, transfer, receiptFor(t, transfer, uint64(iotextypes.ReceiptStatus_Success))),
 		mustBuildBlock(t, 4, change, receiptFor(t, change, uint64(iotextypes.ReceiptStatus_Success))),
@@ -304,12 +318,14 @@ func receiptFor(t *testing.T, selp *action.SealedEnvelope, status uint64, logs .
 	return r.AddLogs(logs...)
 }
 
-func bucketLog(bucketID uint64) *action.Log {
+// bucketLog is the legacy receipt log core emits for handler: the handler name
+// right-aligned in Topics[0], the bucket index in Topics[1].
+func bucketLog(handler string, bucketID uint64) *action.Log {
 	var topic hash.Hash256
 	new(big.Int).SetUint64(bucketID).FillBytes(topic[:])
 	return &action.Log{
 		Address: StakingProtocolAddress,
-		Topics:  []hash.Hash256{hash.ZeroHash256, topic},
+		Topics:  []hash.Hash256{hash.BytesToHash256([]byte(handler)), topic},
 	}
 }
 
@@ -379,9 +395,16 @@ func startClickHouse(name string) (string, error) {
 		cmd := exec.Command("docker", "port", name, "9000/tcp")
 		output, err := cmd.CombinedOutput()
 		if err == nil {
-			parts := strings.Split(strings.TrimSpace(string(output)), ":")
-			if len(parts) == 2 && parts[1] != "" {
-				port = parts[1]
+			// One line per address family ("0.0.0.0:32768", "[::]:32768");
+			// the port is after the last colon of any line.
+			for _, line := range strings.Split(strings.TrimSpace(string(output)), "\n") {
+				line = strings.TrimSpace(line)
+				if i := strings.LastIndex(line, ":"); i >= 0 && i < len(line)-1 {
+					port = line[i+1:]
+					break
+				}
+			}
+			if port != "" {
 				break
 			}
 		}

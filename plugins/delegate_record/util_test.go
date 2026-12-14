@@ -48,7 +48,7 @@ func TestVotes(t *testing.T) {
 		epochData:{num:10250 height:5563081}
 	*/
 	fmt.Printf("%d=", kernel.GetEpochLastBlockHeight(10250))
-	return
+	t.Skip("the epoch 10249 check below is disabled")
 	epochNumber := uint64(10249)
 	pluginHeight := kernel.GetEpochLastBlockHeight(epochNumber)
 	stakings, err := getCandidateStaking(pluginHeight)

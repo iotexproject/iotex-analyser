@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	embeddedpostgres "github.com/fergusstrange/embedded-postgres"
+	"github.com/iotexproject/iotex-analyser/internal/citest"
 	"github.com/iotexproject/iotex-analyser/models"
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
@@ -25,6 +26,10 @@ func runTests(m *testing.M) int {
 	// packages that use embedded postgres in parallel.
 	runtime, err := os.MkdirTemp("", "embedded-postgres-")
 	if err != nil {
+		if citest.Required() {
+			fmt.Printf("FATAL: cannot create the embedded postgres runtime dir: %v\n  CI requires the DB fixture.\n", err)
+			return 1
+		}
 		fmt.Printf("WARNING: %v\n  DB tests will be skipped.\n", err)
 		return m.Run()
 	}
@@ -33,6 +38,10 @@ func runTests(m *testing.M) int {
 		embeddedpostgres.DefaultConfig().Port(9994).RuntimePath(runtime),
 	)
 	if err := pg.Start(); err != nil {
+		if citest.Required() {
+			fmt.Printf("FATAL: embedded postgres failed to start: %v\n  CI requires the DB fixture.\n", err)
+			return 1
+		}
 		fmt.Printf("WARNING: embedded postgres failed to start: %v\n  DB tests will be skipped.\n", err)
 		return m.Run()
 	}
@@ -44,6 +53,10 @@ func runTests(m *testing.M) int {
 		err = testGormDB.AutoMigrate(&models.SystemStakingBucketRecord{})
 	}
 	if err != nil {
+		if citest.Required() {
+			fmt.Printf("FATAL: embedded postgres not usable: %v\n  CI requires the DB fixture.\n", err)
+			return 1
+		}
 		fmt.Printf("WARNING: embedded postgres not usable: %v\n  DB tests will be skipped.\n", err)
 		testGormDB = nil
 	}

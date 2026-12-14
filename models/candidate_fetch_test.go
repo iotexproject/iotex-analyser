@@ -9,6 +9,7 @@ import (
 	"time"
 
 	embeddedpostgres "github.com/fergusstrange/embedded-postgres"
+	"github.com/iotexproject/iotex-analyser/internal/citest"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -37,6 +38,10 @@ func TestMain(m *testing.M) {
 			Port(9991),
 	)
 	if err := pg.Start(); err != nil {
+		if citest.Required() {
+			fmt.Printf("FATAL: embedded postgres failed to start: %v\n  CI requires the DB fixture.\n", err)
+			exit(1)
+		}
 		fmt.Printf("WARNING: embedded postgres failed to start: %v\n  candidate fetch tests will be skipped.\n", err)
 		exit(m.Run())
 	}
@@ -56,6 +61,12 @@ func TestMain(m *testing.M) {
 		Logger:                                   gormLogger,
 	})
 	if err != nil {
+		if citest.Required() {
+			fmt.Printf("FATAL: failed to connect to embedded postgres: %v\n  CI requires the DB fixture.\n", err)
+			_ = pg.Stop()
+			exit(1)
+		}
+		testCandidateDB = nil
 		fmt.Printf("WARNING: failed to connect to embedded postgres: %v\n", err)
 		code := m.Run()
 		_ = pg.Stop()
@@ -63,6 +74,11 @@ func TestMain(m *testing.M) {
 	}
 
 	if err := testCandidateDB.AutoMigrate(&Candidate{}); err != nil {
+		if citest.Required() {
+			fmt.Printf("FATAL: AutoMigrate Candidate failed: %v\n  CI requires the DB fixture.\n", err)
+			_ = pg.Stop()
+			exit(1)
+		}
 		fmt.Printf("WARNING: AutoMigrate Candidate failed: %v\n", err)
 		testCandidateDB = nil
 	}

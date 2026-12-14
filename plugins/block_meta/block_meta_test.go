@@ -10,6 +10,7 @@ import (
 	embeddedpostgres "github.com/fergusstrange/embedded-postgres"
 	"github.com/iotexproject/go-pkgs/hash"
 	dbpkg "github.com/iotexproject/iotex-analyser/db"
+	"github.com/iotexproject/iotex-analyser/internal/citest"
 	"github.com/iotexproject/iotex-analyser/models"
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 	"github.com/iotexproject/iotex-core/v2/test/identityset"
@@ -39,6 +40,10 @@ func TestMain(m *testing.M) {
 		embeddedpostgres.DefaultConfig().RuntimePath(runtime).Port(9989),
 	)
 	if err := pg.Start(); err != nil {
+		if citest.Required() {
+			fmt.Printf("FATAL: embedded postgres failed to start: %v\n  CI requires the DB fixture.\n", err)
+			exit(1)
+		}
 		fmt.Printf("WARNING: embedded postgres failed to start: %v\n  DB tests will be skipped.\n", err)
 		exit(m.Run())
 	}
@@ -49,6 +54,12 @@ func TestMain(m *testing.M) {
 		DisableForeignKeyConstraintWhenMigrating: true,
 	})
 	if err != nil {
+		if citest.Required() {
+			fmt.Printf("FATAL: failed to connect to embedded postgres: %v\n  CI requires the DB fixture.\n", err)
+			_ = pg.Stop()
+			exit(1)
+		}
+		testGormDB = nil
 		fmt.Printf("WARNING: failed to connect to embedded postgres: %v\n  DB tests will be skipped.\n", err)
 		code := m.Run()
 		pg.Stop()
@@ -58,6 +69,11 @@ func TestMain(m *testing.M) {
 	dbpkg.SetDB(testGormDB)
 
 	if err := testGormDB.AutoMigrate(&dbpkg.IndexHeight{}, &dbpkg.Store{}); err != nil {
+		if citest.Required() {
+			fmt.Printf("FATAL: failed to migrate infra tables: %v\n  CI requires the DB fixture.\n", err)
+			_ = pg.Stop()
+			exit(1)
+		}
 		fmt.Printf("WARNING: failed to migrate infra tables: %v\n", err)
 		testGormDB = nil
 	}
@@ -69,6 +85,11 @@ func TestMain(m *testing.M) {
 			operator_address VARCHAR(42)  NOT NULL DEFAULT '',
 			name             VARCHAR(64)  NOT NULL DEFAULT ''
 		)`).Error; err != nil {
+			if citest.Required() {
+				fmt.Printf("FATAL: failed to create candidate table: %v\n  CI requires the DB fixture.\n", err)
+				_ = pg.Stop()
+				exit(1)
+			}
 			fmt.Printf("WARNING: failed to create candidate table: %v\n", err)
 			testGormDB = nil
 		}
@@ -76,6 +97,11 @@ func TestMain(m *testing.M) {
 	// block_meta table
 	if testGormDB != nil {
 		if err := testGormDB.AutoMigrate(&models.BlockMeta{}); err != nil {
+			if citest.Required() {
+				fmt.Printf("FATAL: failed to migrate block_meta: %v\n  CI requires the DB fixture.\n", err)
+				_ = pg.Stop()
+				exit(1)
+			}
 			fmt.Printf("WARNING: failed to migrate block_meta: %v\n", err)
 			testGormDB = nil
 		}
